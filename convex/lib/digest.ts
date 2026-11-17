@@ -7,6 +7,7 @@
 
 import type { HealthState, Source } from "../sourceHealth";
 import type { MatchDimension } from "./matching";
+import { groupedProductLine } from "./eventGroup";
 
 export type DigestSeverity = "class1" | "class2" | "class3" | "unknown";
 
@@ -19,6 +20,9 @@ export type DigestMatchItem = {
   matchedOn: MatchDimension[];
   confidence: "high" | "possible";
   url: string;
+  /** Other products of the same recall event folded into this line (WO-03);
+   *  `title`/`url` are the lead product's. 0 or unset = a single product. */
+  moreCount?: number;
 };
 
 /** One closure/correction line (§9 matrix: only for previously-notified members). */
@@ -27,6 +31,8 @@ export type DigestClosureItem = {
   title: string;
   lifecycle: "completed" | "terminated" | "withdrawn" | "corrected";
   url: string;
+  /** Other products of the same event that closed with it. See above. */
+  moreCount?: number;
 };
 
 /**
@@ -280,7 +286,9 @@ export function renderDigestText(input: DigestInput): string {
         .map((d) => DIMENSION_LABEL[d])
         .join(", ");
       const possible = item.confidence === "possible" ? " (possible match)" : "";
-      lines.push(`• [${SEVERITY_LABEL[item.severity]}] ${item.title} — ${item.firm}`);
+      lines.push(
+        `• [${SEVERITY_LABEL[item.severity]}] ${groupedProductLine(item.title, item.moreCount ?? 0)} — ${item.firm}`,
+      );
       if (reasons) lines.push(`  Why: ${reasons}${possible}`);
       lines.push(`  ${item.url}`);
     }
@@ -304,7 +312,9 @@ export function renderDigestText(input: DigestInput): string {
     lines.push("");
     lines.push("Resolved / updated since your last digest:");
     for (const item of closures) {
-      lines.push(`• ${item.title} — ${LIFECYCLE_LABEL[item.lifecycle]}`);
+      lines.push(
+        `• ${groupedProductLine(item.title, item.moreCount ?? 0)} — ${LIFECYCLE_LABEL[item.lifecycle]}`,
+      );
       lines.push(`  ${item.url}`);
     }
     for (const item of outbreakClosures) {

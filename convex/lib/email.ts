@@ -8,6 +8,7 @@
 // reasons is a Phase-3 push concern, enforced separately when push lands.
 
 import type { MatchDimension, Severity } from "./matching";
+import { groupedCoverageLine, groupedProductLine } from "./eventGroup";
 
 const RESEND_ENDPOINT = "https://api.resend.com/emails";
 
@@ -90,10 +91,13 @@ export type InstantAlert = {
   severity: Severity;
   matchedOn: MatchDimension[];
   url: string;
+  /** Other products of the same recall event this alert also covers (WO-03).
+   *  `title`/`url` are the lead product's; 0 or unset = a single product. */
+  moreCount?: number;
 };
 
 export function instantSubject(alert: InstantAlert): string {
-  return `[${SEVERITY_LABEL[alert.severity]}] Recall: ${alert.title}`;
+  return `[${SEVERITY_LABEL[alert.severity]}] Recall: ${groupedProductLine(alert.title, alert.moreCount ?? 0)}`;
 }
 
 export function renderInstantText(
@@ -105,9 +109,11 @@ export function renderInstantText(
   const lines = [
     `Food Recalls — a recall affects ${householdName}.`,
     "",
-    `${SEVERITY_LABEL[alert.severity]}: ${alert.title}`,
+    `${SEVERITY_LABEL[alert.severity]}: ${groupedProductLine(alert.title, alert.moreCount ?? 0)}`,
     `Company: ${alert.firm}`,
   ];
+  const coverage = groupedCoverageLine(alert.moreCount ?? 0);
+  if (coverage) lines.push(coverage);
   if (reasons) lines.push(`Matched because it involves: ${reasons}.`);
   lines.push("");
   lines.push(`View the recall: ${alert.url}`);

@@ -412,6 +412,27 @@ contentHash) tuple is sent at most once — retries and re-runs are idempotent.
 | Lifecycle → completed/terminated | Yes | Never notified | Never | Never | Timeline entry only |
 | Lifecycle → withdrawn/corrected | Yes | Was previously notified | Never | Closure/correction line in next digest | Marked withdrawn; timeline entry |
 
+**One alert per recall event** (WO-03, 2026-11-16): openFDA files one record per product,
+and one recall event can have dozens. Recalls carry an optional `eventId` (openFDA
+`event_id`; unset for FSIS, where a record already is the whole recall; not part of
+`contentHash`). Notifications group by it:
+
+- Within one ingest run a member gets one email and one push per event, covering all of its
+  matched records and led by the most urgent ("Taylor Farms salad kits and 24 more
+  products"). Each record is still routed by the matrix above; the group takes the most
+  urgent route. Chain-only ('possible') records are never folded into an instant alert.
+- A new record for an event the member already had an instant alert about is an update: no
+  second instant alert; it goes to the next digest. The hard floor is kept whole: the first
+  hard-floor record of an event still goes instant if nothing the member was alerted about
+  in that event was a hard-floor match.
+- Material updates still re-notify, once per event per run. Dedupe stays per (member,
+  record, channel, contentHash); every record an alert covers is logged.
+- Digest lines fold the same way (one line and one counted recall per event).
+- The web push `tag` is the event key (`fda-event-<id>`, else the recall id), so a later
+  push for the same event replaces the earlier one. APNs `apns-collapse-id` will use the
+  same value.
+- Records with no `eventId` behave as a group of one, exactly as before.
+
 **Daily digest:** sends at each member's `digestHour`, containing that member's unsent
 matched items since their previous digest (per the dedupe log), closure lines per the
 matrix, and the data-health status per §10. **Sends even when empty** — the empty digest is

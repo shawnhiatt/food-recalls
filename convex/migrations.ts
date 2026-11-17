@@ -130,3 +130,51 @@ export const runOutbreakSearchBackfill = internalAction({
     return { updated };
   },
 });
+
+// One-off backfill of `eventId` (WO-03, one alert per recall event) onto FDA
+// rows ingested before the field existed. The value is already in each row's
+// stored openFDA payload (`raw.event_id`), so this needs no network. It only
+// patches `eventId`: the field is not in the content hash, so no timeline
+// entry is added and NOTHING is dispatched. Idempotent. Without it, a new
+// product record for an old event would not see the alerts already sent for
+// that event (the daily ingest also fills rows it re-fetches, but only inside
+// its 90-day window).
+//
+//   npx convex run migrations:runRecallEventIdBackfill
+export const backfillRecallEventIdPage = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{ updated: number; isDone: boolean; cursor: string }> => {
+    const page = await ctx.db
+      .query("recalls")
+      .paginate({ cursor: args.cursor, numItems: SEARCH_BACKFILL_PAGE });
+    let updated = 0;
+    for (const doc of page.page) {
+      if (doc.source !== "fda" || doc.eventId) continue;
+      const rawEventId = (doc.raw as { event_id?: unknown } | null)?.event_id;
+      const eventId = typeof rawEventId === "string" ? rawEventId.trim() : "";
+      if (!eventId) continue;
+      await ctx.db.patch(doc._id, { eventId });
+      updated++;
+    }
+    return { updated, isDone: page.isDone, cursor: page.continueCursor };
+  },
+});
+
+export const runRecallEventIdBackfill = internalAction({
+  args: {},
+  handler: async (ctx): Promise<{ updated: number }> => {
+    let cursor: string | null = null;
+    let updated = 0;
+    for (;;) {
+      const res: { updated: number; isDone: boolean; cursor: string } =
+        await ctx.runMutation(internal.migrations.backfillRecallEventIdPage, { cursor });
+      updated += res.updated;
+      if (res.isDone) break;
+      cursor = res.cursor;
+    }
+    return { updated };
+  },
+});

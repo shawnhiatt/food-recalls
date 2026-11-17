@@ -1,12 +1,18 @@
 import { internalMutation, internalQuery, query } from "./_generated/server";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import { normalizedRecallFields, hazardTypeValidator } from "./schema";
 import type { NormalizedRecall } from "./adapters/types";
 import { isFreshForNotification } from "./lib/matching";
 import { buildRecallSearchText, normalizeSearchQuery } from "./lib/search";
+import { recallGroupKey } from "./lib/eventGroup";
+
+type DispatchItem = {
+  recallId: Id<"recalls">;
+  event: "new" | "material" | "closure";
+};
 
 // Upsert on (source, sourceId) with content-hash revisioning (SPEC.md §4):
 //   hash unchanged  → touch updatedAt only (no timeline entry, per §9 matrix)
@@ -114,6 +120,17 @@ export const upsertBatch = internalMutation({
   handler: async (ctx, args): Promise<UpsertCounts> => {
     const now = Date.now();
     const counts: UpsertCounts = { inserted: 0, materialUpdates: 0, touched: 0 };
+    // One dispatch per recall event, not per record (WO-03): records that
+    // share a group key are handed to notifications together, so a member
+    // gets one alert for a 25-product event. Scheduled once, after the loop.
+    const pending = new Map<string, DispatchItem[]>();
+    const queueDispatch = (
+      doc: { _id: Id<"recalls">; source: string; eventId?: string },
+      event: DispatchItem["event"],
+    ) => {
+      const key = recallGroupKey(doc);
+      pending.set(key, [...(pending.get(key) ?? []), { recallId: doc._id, event }]);
+    };
 
     for (const record of args.records) {
       const existing = await ctx.db
@@ -142,16 +159,18 @@ export const upsertBatch = internalMutation({
         // Notify only on recently-published recalls (§9). The recency guard
         // also keeps the historical backfill from scheduling ~29k dispatches.
         if (isFreshForNotification(record.recallDate, now)) {
-          await ctx.scheduler.runAfter(0, internal.notifications.dispatchForRecall, {
-            recallId: id,
-            event: "new",
-          });
+          queueDispatch({ _id: id, source: record.source, eventId: record.eventId }, "new");
         }
         continue;
       }
 
       if (existing.contentHash === record.contentHash) {
-        await ctx.db.patch(existing._id, { updatedAt: now });
+        // Rows ingested before `eventId` existed pick it up here, silently:
+        // it is not in the hash, so this is never a revision or a dispatch.
+        await ctx.db.patch(existing._id, {
+          updatedAt: now,
+          ...(record.eventId && !existing.eventId ? { eventId: record.eventId } : {}),
+        });
         counts.touched++;
         continue;
       }
@@ -207,20 +226,23 @@ export const upsertBatch = internalMutation({
       const becameClosed =
         !CLOSED_LIFECYCLES.has(existing.lifecycle) &&
         CLOSED_LIFECYCLES.has(record.lifecycle);
+      const groupDoc = {
+        _id: existing._id,
+        source: record.source,
+        eventId: record.eventId ?? existing.eventId,
+      };
       if (becameClosed) {
-        await ctx.scheduler.runAfter(0, internal.notifications.dispatchForRecall, {
-          recallId: existing._id,
-          event: "closure",
-        });
+        queueDispatch(groupDoc, "closure");
       } else if (!CLOSED_LIFECYCLES.has(record.lifecycle)) {
-        await ctx.scheduler.runAfter(0, internal.notifications.dispatchForRecall, {
-          recallId: existing._id,
-          event: "material",
-        });
+        queueDispatch(groupDoc, "material");
       }
       // Still-closed recall edited again → timeline entry only: resolved/
       // withdrawn recalls never notify (§17.12) and non-active records are
       // excluded from matching (§10).
+    }
+
+    for (const items of pending.values()) {
+      await ctx.scheduler.runAfter(0, internal.notifications.dispatchForEvent, { items });
     }
 
     return counts;

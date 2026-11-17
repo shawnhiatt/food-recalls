@@ -19,6 +19,7 @@ import type { AdapterResult } from "./types";
 /** Loosely-typed shape of one openFDA enforcement result. */
 type OpenFdaRecord = {
   recall_number?: unknown;
+  event_id?: unknown;
   status?: unknown;
   classification?: unknown;
   recalling_firm?: unknown;
@@ -68,6 +69,9 @@ export function normalizeOpenFdaRecord(raw: unknown): AdapterResult {
   const firm = str(record.recalling_firm);
   const distribution = str(record.distribution_pattern);
   const rawStatus = str(record.status);
+  // One FDA recall event has one record per product; notifications group by
+  // it (WO-03). Omitted, not "", when absent. Not part of the content hash.
+  const eventId = str(record.event_id);
   const classification = str(record.classification);
 
   const enrichmentText = `${reason} ${productDesc}`;
@@ -83,6 +87,7 @@ export function normalizeOpenFdaRecord(raw: unknown): AdapterResult {
     record: {
       source: "fda",
       sourceId,
+      ...(eventId ? { eventId } : {}),
       title,
       firm,
       classification,

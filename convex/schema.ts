@@ -42,6 +42,12 @@ export const updateHistoryEntryValidator = v.object({
 export const normalizedRecallFields = {
   source: v.union(v.literal("fda"), v.literal("fsis")),
   sourceId: v.string(),
+  // The source's recall-EVENT id (openFDA `event_id`): one event has one
+  // record per product, and notifications group by it (WO-03). Unset for FSIS,
+  // where a record already is the whole recall, and for rows ingested before
+  // the field existed until migrations:runRecallEventIdBackfill fills them.
+  // Deliberately NOT part of contentHash.
+  eventId: v.optional(v.string()),
   title: v.string(),
   firm: v.string(),
   classification: v.string(), // Class I / II / III (raw agency wording preserved)
@@ -116,6 +122,7 @@ export default defineSchema({
     .index("by_source_id", ["source", "sourceId"])
     .index("by_recall_date", ["recallDate"])
     .index("by_lifecycle", ["lifecycle"])
+    .index("by_event", ["source", "eventId"])
     .searchIndex("search_text", {
       searchField: "searchText",
       filterFields: ["lifecycle"],

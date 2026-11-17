@@ -14,6 +14,8 @@ import type { AdapterResult } from "./types";
 // regulate these). API: https://www.fsis.usda.gov/fsis/api/recall/v/1 — a flat
 // JSON array whose fields are Drupal-style `field_*` strings. States arrive as
 // a comma-separated list of full names; summaries contain HTML.
+// No `eventId`: FSIS publishes one record per recall (products are listed
+// inside it), so each record is already its own notification group (WO-03).
 
 type FsisRecord = {
   field_recall_number?: unknown;

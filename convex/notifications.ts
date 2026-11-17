@@ -31,6 +31,7 @@ import {
   type OutbreakInstantAlert,
 } from "./lib/email";
 import { renderPushPayload, renderOutbreakPushPayload } from "./lib/push";
+import { mostSevere, recallGroupKey, sortByUrgency } from "./lib/eventGroup";
 import { computeHealthState, type HealthState } from "./sourceHealth";
 
 // Notification dispatch (SPEC.md §9). The §7 matcher and the §9 decision matrix
@@ -218,32 +219,70 @@ async function enqueueOutbreakClosure(
   else await ctx.db.insert("digestQueue", row);
 }
 
+const recallDispatchEvent = v.union(
+  v.literal("new"),
+  v.literal("material"),
+  v.literal("closure"),
+);
+
+type RecallDispatchEvent = "new" | "material" | "closure";
+
+type RecallDispatchResult = {
+  dispatched: number;
+  reason?: "stale-new" | "closed-material";
+};
+
 /**
- * Match one recall revision against every household and route notifications per
- * the §9 matrix. Scheduled by `recalls.upsertBatch` on insert (event 'new'),
- * material revision ('material'), and lifecycle-into-closed transition
- * ('closure'). Runs after the upsert commits, so the recall is readable here.
+ * Match recall revisions against every household and route notifications per
+ * the §9 matrix — ONE alert per member per recall event (WO-03). openFDA files
+ * one record per product, so the records are grouped by `recallGroupKey` (the
+ * source event id; a record without one is its own group and behaves exactly
+ * as a lone record always has):
+ *
+ *  - Within a group, each record is still matched and routed on its own by
+ *    `decideRoute` (threshold + hard floor). The group takes its most urgent
+ *    route: if any record goes instant, the member gets one email and one push
+ *    covering the group's not-yet-sent matched records, led by the most urgent
+ *    one ("… and 24 more products"). Otherwise the records queue for the
+ *    digest, which folds them into one line at drain time.
+ *  - Chain-only ("possible") records are never folded into an instant alert;
+ *    they keep their own digest line and its "possible" label (§7).
+ *  - A NEW record for an event the member already had an instant alert about
+ *    (on that channel) is an update, not a new alert: no second instant send.
+ *    It goes to the email digest instead. "Already alerted" is read from the
+ *    existing send log — any instant row for a sibling record of the event —
+ *    so it needs no extra state. Exception: the first hard-floor record of an
+ *    event still goes instant (see planChannel). A material revision still
+ *    re-notifies (§9 "Material update"), once for the event.
+ *  - Dedupe stays per (member, record, channel, contentHash): a send row is
+ *    written for every record an alert covers, so a replay sends nothing.
  */
-export const dispatchForRecall = internalMutation({
-  args: {
-    recallId: v.id("recalls"),
-    event: v.union(
-      v.literal("new"),
-      v.literal("material"),
-      v.literal("closure"),
-    ),
-  },
-  handler: async (ctx, { recallId, event }) => {
+async function dispatchRecallItems(
+  ctx: MutationCtx,
+  requested: Array<{ recallId: Id<"recalls">; event: RecallDispatchEvent }>,
+): Promise<RecallDispatchResult> {
+  const now = Date.now();
+  let reason: RecallDispatchResult["reason"];
+
+  type Item = {
+    recall: Doc<"recalls">;
+    event: RecallDispatchEvent;
+    severity: Severity;
+  };
+  const groups = new Map<string, Item[]>();
+  const seen = new Set<string>();
+  for (const { recallId, event } of requested) {
+    if (seen.has(recallId)) continue;
+    seen.add(recallId);
     const recall = await ctx.db.get(recallId);
-    if (!recall) return { dispatched: 0 };
-    const now = Date.now();
-    const severity = severityOf(recall.classification);
+    if (!recall) continue;
 
     // Backfill guard: a NEW alert only notifies if recently published. Old
     // records surface in the feed's household section (re-rank) but never blast
     // the digest (§7, §17.11).
     if (event === "new" && !isFreshForNotification(recall.recallDate, now)) {
-      return { dispatched: 0, reason: "stale-new" as const };
+      reason = "stale-new";
+      continue;
     }
 
     // §17.12 / §10: a material update to an already-closed recall is timeline
@@ -253,12 +292,49 @@ export const dispatchForRecall = internalMutation({
     // closed→closed edit that upsertBatch no longer schedules (defense in
     // depth, like the freshness guard above).
     if (event === "material" && recall.lifecycle !== "active") {
-      return { dispatched: 0, reason: "closed-material" as const };
+      reason = "closed-material";
+      continue;
     }
 
-    const households = await ctx.db.query("households").collect();
-    let dispatched = 0;
-    let anyMatch = false; // §15: mirror this recall's image if it matched anyone
+    const key = recallGroupKey(recall);
+    const item = { recall, event, severity: severityOf(recall.classification) };
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  if (groups.size === 0) return { dispatched: 0, ...(reason ? { reason } : {}) };
+
+  const households = await ctx.db.query("households").collect();
+  let dispatched = 0;
+  const matchedRecalls = new Map<Id<"recalls">, Doc<"recalls">>(); // §15 image mirror
+
+  for (const [groupKey, items] of groups) {
+    // Sibling records of this group's source event, for the "already alerted
+    // about this event" check. Loaded once per group, only if asked for.
+    const eventSource = items[0]!.recall;
+    let siblings: Doc<"recalls">[] | undefined;
+    /** The event's records this member already had an instant alert about. */
+    const instantAlertedSiblings = async (
+      memberId: Id<"members">,
+      channel: "email" | "push",
+    ): Promise<Doc<"recalls">[]> => {
+      if (!eventSource.eventId) return [];
+      siblings ??= await ctx.db
+        .query("recalls")
+        .withIndex("by_event", (q) =>
+          q.eq("source", eventSource.source).eq("eventId", eventSource.eventId),
+        )
+        .collect();
+      const alerted: Doc<"recalls">[] = [];
+      for (const sibling of siblings) {
+        const sends = await ctx.db
+          .query("notificationsSent")
+          .withIndex("by_member_alert", (q) =>
+            q.eq("memberId", memberId).eq("alertId", sibling._id).eq("channel", channel),
+          )
+          .collect();
+        if (sends.some((s) => s.mode === "instant")) alerted.push(sibling);
+      }
+      return alerted;
+    };
 
     for (const household of households) {
       const prefs = await ctx.db
@@ -267,8 +343,13 @@ export const dispatchForRecall = internalMutation({
         .unique();
       if (!prefs) continue;
 
-      const match = matchRecall(recall, prefs);
-      if (match.matched) anyMatch = true;
+      const matches = items.map((item) => ({
+        ...item,
+        match: matchRecall(item.recall, prefs),
+      }));
+      for (const m of matches) {
+        if (m.match.matched) matchedRecalls.set(m.recall._id, m.recall);
+      }
       const members = await ctx.db
         .query("members")
         .withIndex("by_household", (q) => q.eq("householdId", household._id))
@@ -282,10 +363,12 @@ export const dispatchForRecall = internalMutation({
         // No channel opted in → no notification on any path below.
         if (!settings || (!settings.emailOptIn && !settings.pushOptIn)) continue;
 
-        if (event === "closure") {
+        for (const { recall, severity, match } of matches.filter(
+          (m) => m.event === "closure",
+        )) {
           // A now-closed recall must never announce itself as new: drop any
           // still-pending match line for it first.
-          const rows = await queueRowsFor(ctx, member._id, recallId);
+          const rows = await queueRowsFor(ctx, member._id, recall._id);
           for (const r of rows.filter((r) => r.kind === "match")) {
             await ctx.db.delete(r._id);
           }
@@ -299,45 +382,104 @@ export const dispatchForRecall = internalMutation({
             .withIndex("by_member_alert", (q) =>
               q
                 .eq("memberId", member._id)
-                .eq("alertId", recallId)
+                .eq("alertId", recall._id)
                 .eq("channel", "email"),
             )
             .collect();
           if (priorSends.length === 0) continue; // never notified → timeline only
           await enqueueClosure(ctx, { memberId: member._id, recall, severity, now });
           dispatched++;
-          continue;
         }
 
-        if (!match.matched) continue; // national feed only, no notification
+        // Everything else: matched records only (unmatched = national feed
+        // only, no notification), each routed on its own by the §9 matrix,
+        // most urgent first so the lead of any alert is the one that matters.
+        const routed = sortByUrgency(
+          matches
+            .filter((m) => m.event !== "closure" && m.match.matched)
+            .map((m) => {
+              const decision = decideRoute({
+                match: m.match,
+                severity: m.severity,
+                threshold: settings.urgencyThreshold,
+              });
+              return { ...m, route: decision.route, hardFloor: decision.hardFloor };
+            }),
+        );
+        if (routed.length === 0) continue;
 
-        const decision = decideRoute({
-          match,
-          severity,
-          threshold: settings.urgencyThreshold,
-        });
+        /**
+         * For one channel: which not-yet-sent records does an instant alert
+         * cover (empty = no instant alert on this channel), and which are left
+         * for the digest.
+         */
+        const planChannel = async (channel: "email" | "push") => {
+          const unsent: typeof routed = [];
+          for (const m of routed) {
+            if (
+              !(await hasSentRevision(ctx, member._id, m.recall._id, m.recall.contentHash, channel))
+            ) {
+              unsent.push(m);
+            }
+          }
+          let triggers = unsent.filter((m) => m.route === "instant");
+          // A new record for an event this member already had an instant
+          // alert about is an update: it can't trigger a second one. The one
+          // exception keeps the §9 hard floor whole: if the new record is a
+          // hard-floor match (Class I + allergen / risk group) and nothing
+          // they were alerted about in this event was, they have not yet been
+          // told the event touches that — so it still goes instant, once.
+          if (triggers.some((m) => m.event === "new")) {
+            const alerted = await instantAlertedSiblings(member._id, channel);
+            if (alerted.length > 0) {
+              const hardFloorAlerted = alerted.some(
+                (sibling) =>
+                  decideRoute({
+                    match: matchRecall(sibling, prefs),
+                    severity: severityOf(sibling.classification),
+                    threshold: settings.urgencyThreshold,
+                  }).hardFloor,
+              );
+              triggers = triggers.filter(
+                (m) => m.event !== "new" || (m.hardFloor && !hardFloorAlerted),
+              );
+            }
+          }
+          if (triggers.length === 0) return { covered: [], rest: unsent };
+          // The alert is going out for this event anyway, so it carries the
+          // group's other unsent records too — except chain-only "possible"
+          // ones, which stay digest-only and labeled (§7).
+          const covers = (m: (typeof routed)[number]) =>
+            m.route === "instant" || m.match.overallConfidence !== "possible";
+          return {
+            covered: unsent.filter(covers),
+            rest: unsent.filter((m) => !covers(m)),
+          };
+        };
 
-        if (decision.route === "instant") {
-          if (
-            settings.emailOptIn &&
-            !(await hasSentRevision(ctx, member._id, recallId, recall.contentHash, "email"))
-          ) {
+        if (settings.emailOptIn) {
+          const { covered, rest } = await planChannel("email");
+          if (covered.length > 0) {
             // Dedupe claim BEFORE the send (at-most-once): record, then schedule.
-            await ctx.db.insert("notificationsSent", {
-              memberId: member._id,
-              alertId: recallId,
-              alertType: "recall",
-              contentHash: recall.contentHash,
-              channel: "email",
-              mode: "instant",
-              sentAt: now,
-            });
+            for (const m of covered) {
+              await ctx.db.insert("notificationsSent", {
+                memberId: member._id,
+                alertId: m.recall._id,
+                alertType: "recall",
+                contentHash: m.recall.contentHash,
+                channel: "email",
+                mode: "instant",
+                sentAt: now,
+              });
+            }
+            const lead = covered[0]!;
             const alert: InstantAlert = {
-              title: recall.title,
-              firm: recall.firm,
-              severity,
-              matchedOn: match.matchedOn,
-              url: recallUrl(recallId),
+              title: lead.recall.title,
+              firm: lead.recall.firm,
+              severity: mostSevere(covered.map((m) => m.severity)),
+              matchedOn: [...new Set(covered.flatMap((m) => m.match.matchedOn))],
+              url: recallUrl(lead.recall._id),
+              moreCount: covered.length - 1,
             };
             const message: EmailMessage = {
               to: member.email,
@@ -355,26 +497,46 @@ export const dispatchForRecall = internalMutation({
             );
             dispatched++;
           }
+          // The email digest is the sole "quiet" channel — push is
+          // instant-only and simply doesn't fire below its threshold.
+          if (settings.digestEnabled) {
+            for (const m of rest) {
+              await enqueueMatch(ctx, {
+                memberId: member._id,
+                recall: m.recall,
+                match: m.match,
+                severity: m.severity,
+                now,
+              });
+              dispatched++;
+            }
+          }
+        }
 
-          if (
-            settings.pushOptIn &&
-            settings.pushSubscription &&
-            !(await hasSentRevision(ctx, member._id, recallId, recall.contentHash, "push"))
-          ) {
-            await ctx.db.insert("notificationsSent", {
-              memberId: member._id,
-              alertId: recallId,
-              alertType: "recall",
-              contentHash: recall.contentHash,
-              channel: "push",
-              mode: "instant",
-              sentAt: now,
-            });
+        if (settings.pushOptIn && settings.pushSubscription) {
+          const { covered } = await planChannel("push");
+          if (covered.length > 0) {
+            for (const m of covered) {
+              await ctx.db.insert("notificationsSent", {
+                memberId: member._id,
+                alertId: m.recall._id,
+                alertType: "recall",
+                contentHash: m.recall.contentHash,
+                channel: "push",
+                mode: "instant",
+                sentAt: now,
+              });
+            }
+            const lead = covered[0]!;
             const payload = renderPushPayload({
-              title: recall.title,
-              severity,
-              url: recallUrl(recallId),
-              tag: recallId,
+              title: lead.recall.title,
+              severity: mostSevere(covered.map((m) => m.severity)),
+              url: recallUrl(lead.recall._id),
+              // The event id when there is one, else the recall id: a later
+              // push for the same event replaces this one. The APNs collapse
+              // id will be this same value (iOS ticket B-08).
+              tag: groupKey,
+              moreCount: covered.length - 1,
             });
             await ctx.scheduler.runAfter(0, internal.push.sendPushNotification, {
               memberId: member._id,
@@ -383,33 +545,47 @@ export const dispatchForRecall = internalMutation({
             });
             dispatched++;
           }
-        } else if (
-          decision.route === "digest" &&
-          settings.emailOptIn &&
-          settings.digestEnabled
-        ) {
-          // The email digest is the sole "quiet" channel — push is
-          // instant-only and simply doesn't fire below its threshold.
-          await enqueueMatch(ctx, {
-            memberId: member._id,
-            recall,
-            match,
-            severity,
-            now,
-          });
-          dispatched++;
         }
       }
     }
+  }
 
-    // §15: a matched recall is one a household cares about — mirror its image so
-    // the card keeps its photo after the press-release URL rots. Idempotent.
-    if (anyMatch && recall.imageUrl && !recall.imageStorageId) {
-      await ctx.scheduler.runAfter(0, internal.images.mirrorRecallImage, { recallId });
+  // §15: a matched recall is one a household cares about — mirror its image so
+  // the card keeps its photo after the press-release URL rots. Idempotent.
+  for (const recall of matchedRecalls.values()) {
+    if (recall.imageUrl && !recall.imageStorageId) {
+      await ctx.scheduler.runAfter(0, internal.images.mirrorRecallImage, {
+        recallId: recall._id,
+      });
     }
+  }
 
-    return { dispatched };
+  return { dispatched };
+}
+
+/**
+ * Dispatch for a single recall revision. Kept for operators and tests; ingest
+ * goes through `dispatchForEvent`. Same rules either way: this is a group of
+ * one, and it still honors "already alerted about this event".
+ */
+export const dispatchForRecall = internalMutation({
+  args: { recallId: v.id("recalls"), event: recallDispatchEvent },
+  handler: async (ctx, { recallId, event }) =>
+    await dispatchRecallItems(ctx, [{ recallId, event }]),
+});
+
+/**
+ * Dispatch for the records of one recall event that changed in one upsert
+ * batch. Scheduled by `recalls.upsertBatch` — once per event, not per record —
+ * on insert ('new'), material revision ('material'), and lifecycle-into-closed
+ * transition ('closure'). Runs after the upsert commits, so the recalls are
+ * readable here.
+ */
+export const dispatchForEvent = internalMutation({
+  args: {
+    items: v.array(v.object({ recallId: v.id("recalls"), event: recallDispatchEvent })),
   },
+  handler: async (ctx, { items }) => await dispatchRecallItems(ctx, items),
 });
 
 /**
@@ -674,6 +850,10 @@ export const drainDueDigests = internalMutation({
         .collect();
 
       const items: DigestItem[] = [];
+      const recallLines = new Map<
+        string,
+        Array<{ row: Doc<"digestQueue">; recall: Doc<"recalls"> }>
+      >();
       for (const row of queueRows) {
         if (row.alertType === "outbreak") {
           const outbreak = await ctx.db.get(row.alertId as Id<"outbreaks">);
@@ -698,23 +878,45 @@ export const drainDueDigests = internalMutation({
         }
         const recall = await ctx.db.get(row.alertId as Id<"recalls">);
         if (!recall) continue; // recall vanished → drop the line
-        if (row.kind === "closure") {
-          if (recall.lifecycle === "active") continue; // reopened → stale closure
+        if (row.kind === "closure" && recall.lifecycle === "active") continue; // reopened → stale closure
+        // One line per recall event (WO-03): rows for products of the same
+        // event fold together, matches and closures separately.
+        const lineKey =
+          row.kind === "closure"
+            ? `closure|${recall.lifecycle}|${recallGroupKey(recall)}`
+            : `match|${recallGroupKey(recall)}`;
+        recallLines.set(lineKey, [...(recallLines.get(lineKey) ?? []), { row, recall }]);
+      }
+
+      for (const entries of recallLines.values()) {
+        const ordered = sortByUrgency(
+          entries.map((e) => ({ ...e, severity: e.row.severity })),
+        );
+        const lead = ordered[0]!;
+        if (lead.row.kind === "closure") {
+          if (lead.recall.lifecycle === "active") continue; // narrowed above
           items.push({
             kind: "closure",
-            title: recall.title,
-            lifecycle: recall.lifecycle,
-            url: recallUrl(row.alertId),
+            title: lead.recall.title,
+            lifecycle: lead.recall.lifecycle,
+            url: recallUrl(lead.recall._id),
+            moreCount: ordered.length - 1,
           });
         } else {
           items.push({
             kind: "match",
-            title: recall.title,
-            firm: recall.firm,
-            severity: row.severity,
-            matchedOn: row.matchedOn as MatchDimension[],
-            confidence: row.confidence,
-            url: recallUrl(row.alertId),
+            title: lead.recall.title,
+            firm: lead.recall.firm,
+            severity: lead.severity,
+            matchedOn: [
+              ...new Set(ordered.flatMap((e) => e.row.matchedOn)),
+            ] as MatchDimension[],
+            // "possible" only when every folded line is a possible match.
+            confidence: ordered.some((e) => e.row.confidence === "high")
+              ? "high"
+              : "possible",
+            url: recallUrl(lead.recall._id),
+            moreCount: ordered.length - 1,
           });
         }
       }

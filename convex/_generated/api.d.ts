@@ -34,6 +34,7 @@ import type * as lib_contentHash from "../lib/contentHash.js";
 import type * as lib_digest from "../lib/digest.js";
 import type * as lib_email from "../lib/email.js";
 import type * as lib_enrichment from "../lib/enrichment.js";
+import type * as lib_eventGroup from "../lib/eventGroup.js";
 import type * as lib_lifecycle from "../lib/lifecycle.js";
 import type * as lib_matching from "../lib/matching.js";
 import type * as lib_members from "../lib/members.js";
@@ -88,6 +89,7 @@ declare const fullApi: ApiFromModules<{
   "lib/digest": typeof lib_digest;
   "lib/email": typeof lib_email;
   "lib/enrichment": typeof lib_enrichment;
+  "lib/eventGroup": typeof lib_eventGroup;
   "lib/lifecycle": typeof lib_lifecycle;
   "lib/matching": typeof lib_matching;
   "lib/members": typeof lib_members;

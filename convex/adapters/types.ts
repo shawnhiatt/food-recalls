@@ -8,6 +8,8 @@ import type { Lifecycle } from "../lib/lifecycle";
 export type NormalizedRecall = {
   source: "fda" | "fsis";
   sourceId: string;
+  /** Source recall-event id (openFDA `event_id`); groups notifications. */
+  eventId?: string;
   title: string;
   firm: string;
   classification: string;
